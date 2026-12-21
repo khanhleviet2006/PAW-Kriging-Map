@@ -5,6 +5,7 @@ import {
   Droplets,
   Gauge,
   MapPin,
+  Printer,
   Radio,
   Sparkles,
   Thermometer,
@@ -14,12 +15,14 @@ import {
 import type { Metric } from '../../types/domain'
 import { metricConfig } from '../environmental-layers/config'
 import { formatDMS, getNodeKind, krigingModelLabel, statusBadgeLabel } from './geo'
-import type { PlotClickResult, Snapshot, SnapshotNode } from './types'
+import { openPrintableReport } from './report'
+import type { InterpolationMeta, PlotClickResult, Snapshot, SnapshotNode } from './types'
 
 type Props = {
   snapshot: Snapshot
   metric: Metric
   depth: string
+  meta?: InterpolationMeta | null
   selectedNode: SnapshotNode | undefined
   plotResult: PlotClickResult | null
   plotLoading: boolean
@@ -31,6 +34,7 @@ export function SelectionCard({
   snapshot,
   metric,
   depth,
+  meta = null,
   selectedNode,
   plotResult,
   plotLoading,
@@ -178,6 +182,11 @@ export function SelectionCard({
                       ? `${plotResult.value.toLocaleString('vi-VN', { maximumFractionDigits: 1 })} ${plotResult.unit}`
                       : 'Chưa đủ trạm đo'}
                   </div>
+                  {plotResult.std_error !== null && plotResult.std_error !== undefined && (
+                    <span className="paw-point-stderr">
+                      Sai số nội suy (σ): ±{plotResult.std_error.toLocaleString('vi-VN', { maximumFractionDigits: 2 })} {plotResult.unit}
+                    </span>
+                  )}
                 </div>
                 {plotResult.kriging_model && (
                   <div className="paw-model-badge">
@@ -280,9 +289,20 @@ export function SelectionCard({
         )
       )}
 
-      <button className="paw-clear-action" onClick={onClear}>
-        <X size={14} /> Hủy chọn
-      </button>
+      <div className="paw-card-footer-actions">
+        {plotResult?.plot && (
+          <button
+            type="button"
+            className="paw-btn-secondary"
+            onClick={() => openPrintableReport({ snapshot, metric, depth, meta, plotResult })}
+          >
+            <Printer size={14} /> In báo cáo ô
+          </button>
+        )}
+        <button className="paw-clear-action" onClick={onClear}>
+          <X size={14} /> Hủy chọn
+        </button>
+      </div>
     </aside>
   )
 }

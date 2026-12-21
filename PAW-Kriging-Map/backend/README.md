@@ -1,3 +1,5 @@
+> **Hướng dẫn hợp nhất mới nhất:** Xem [README gốc](../README.md) cho bản PAW Kriging Map (`Start-PAW.cmd`, nội suy Ordinary Kriging, mô phỏng `DOI-CHE` và `Run-Tests.cmd`). Tài liệu dưới đây là ghi chú chi tiết phần Backend kế thừa từ App 1.
+
 > Luồng hiện tại: [Khởi động không cần thao tác](docs/ZERO_INTERACTION_STARTUP.md). Hướng dẫn nhập khu/mã truy cập trong tài liệu cũ đã được thay thế.
 
 # PAW Backend — Node cảm biến di động GPS

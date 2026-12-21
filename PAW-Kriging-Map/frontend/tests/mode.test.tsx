@@ -1,34 +1,46 @@
-import { render, screen } from '@testing-library/react'
+import { act, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter, useNavigate } from 'react-router-dom'
 import { describe, expect, it } from 'vitest'
 import { AppRoutes } from '../src/app/AppRoutes'
+
+function TestNavHarness({ onReady }: { onReady: (go: (to: string) => void) => void }) {
+  const navigate = useNavigate()
+  onReady((to) => {
+    void navigate(to)
+  })
+  return null
+}
+
 describe('Chế độ dữ liệu và ngưỡng', () => {
   it('LIVE lỗi không hiển thị số đo DEMO còn trong cache', async () => {
     const user = userEvent.setup()
+    let go: (to: string) => void = () => {}
     render(
       <MemoryRouter initialEntries={['/history']}>
+        <TestNavHarness onReady={(fn) => (go = fn)} />
         <AppRoutes />
       </MemoryRouter>,
     )
     expect(await screen.findByRole('combobox', { name: 'Chỉ số' })).toBeInTheDocument()
-    await user.click(screen.getByRole('link', { name: 'Cài đặt' }))
-    await user.selectOptions(screen.getByRole('combobox', { name: 'Chế độ dữ liệu' }), 'LIVE')
+    act(() => go('/dev/settings'))
+    await user.selectOptions(await screen.findByRole('combobox', { name: 'Chế độ dữ liệu' }), 'LIVE')
     expect(screen.getByText('LIVE · Chưa xác minh kết nối')).toBeInTheDocument()
     await user.click(screen.getByRole('link', { name: 'Lịch sử đo' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('LIVE chưa sẵn sàng')
     expect(screen.queryByRole('combobox', { name: 'Chỉ số' })).not.toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Thử lại' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('Không có dữ liệu DEMO thay thế')
-    await user.click(screen.getByRole('link', { name: 'Cài đặt' }))
-    await user.selectOptions(screen.getByRole('combobox', { name: 'Chế độ dữ liệu' }), 'DEMO')
+    act(() => go('/dev/settings'))
+    await user.selectOptions(await screen.findByRole('combobox', { name: 'Chế độ dữ liệu' }), 'DEMO')
     await user.click(screen.getByRole('link', { name: 'Lịch sử đo' }))
     expect(await screen.findByRole('combobox', { name: 'Chỉ số' })).toBeInTheDocument()
   })
+
   it('kiểm tra ngưỡng, áp dụng và hiện cảnh báo tương ứng', async () => {
     const user = userEvent.setup()
     render(
-      <MemoryRouter initialEntries={['/settings']}>
+      <MemoryRouter initialEntries={['/dev/settings']}>
         <AppRoutes />
       </MemoryRouter>,
     )

@@ -3,7 +3,11 @@ import type { FormEvent } from 'react'
 import {
   Bell,
   ChartNoAxesCombined,
+  CheckCircle2,
   Cpu,
+  Download,
+  Play,
+  Printer,
   Radio,
   RotateCcw,
   Save,
@@ -11,12 +15,23 @@ import {
   Settings2,
   X,
 } from 'lucide-react'
+import {
+  CartesianGrid,
+  Line,
+  LineChart,
+  ReferenceLine,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts'
 import { metrics } from '../../types/domain'
 import type { Metric } from '../../types/domain'
 import { usePreferences } from '../../app/preferences'
 import { DEFAULT_THRESHOLDS, metricConfig } from '../environmental-layers/config'
 import { displayReading } from './data'
 import { getNodeKind, krigingModelLabel, statusBadgeLabel } from './geo'
+import { openPrintableReport } from './report'
 import type {
   Connection,
   Imagery,
@@ -38,6 +53,7 @@ type Props = {
   snapshot: Snapshot
   points: Points
   metric: Metric
+  depth: string
   imagery: Imagery | undefined
   meta: InterpolationMeta | null
   onSelectNode: (nodeId: string) => void
@@ -52,23 +68,40 @@ export function MapDrawer({
   snapshot,
   points,
   metric,
+  depth,
   imagery,
   meta,
   onSelectNode,
 }: Props) {
   const { thresholds, setThresholds } = usePreferences()
   const [search, setSearch] = useState('')
-  const [historyItems, setHistoryItems] = useState<Reading[]>([])
-  const [historyLoading, setHistoryLoading] = useState(false)
   const [historyNode, setHistoryNode] = useState<string>('')
+  const [alertFeedback, setAlertFeedback] = useState('')
+  const [demoFeedback, setDemoFeedback] = useState('')
+  const [demoBusy, setDemoBusy] = useState(false)
+  const historyRequestKey =
+    open && tab === 'history' && connection
+      ? `${connection.baseUrl}|${connection.farmId}|${historyNode}|${metric}`
+      : null
+  const [historyState, setHistoryState] = useState<{ key: string | null; items: Reading[] }>({
+    key: null,
+    items: [],
+  })
+  const historyLoading = Boolean(historyRequestKey && historyState.key !== historyRequestKey)
+  const historyItems = useMemo(
+    () => (historyState.key === historyRequestKey ? historyState.items : []),
+    [historyState, historyRequestKey],
+  )
 
   // Form ngưỡng màu minh họa trong tab Cài đặt
+  const [prevThresholds, setPrevThresholds] = useState(thresholds)
   const [draft, setDraft] = useState(() => structuredClone(thresholds))
   const [settingsMsg, setSettingsMsg] = useState('')
 
-  useEffect(() => {
+  if (prevThresholds !== thresholds) {
+    setPrevThresholds(thresholds)
     setDraft(structuredClone(thresholds))
-  }, [thresholds])
+  }
 
   // Đóng Drawer khi bấm phím Escape mà vẫn giữ nguyên bản đồ
   useEffect(() => {
@@ -81,9 +114,8 @@ export function MapDrawer({
   }, [open, onClose])
 
   useEffect(() => {
-    if (!open || tab !== 'history' || !connection) return
+    if (!historyRequestKey || !connection) return
     const controller = new AbortController()
-    setHistoryLoading(true)
     const repo = createFieldRepository(connection)
     repo
       .measurements(controller.signal, {
@@ -92,16 +124,17 @@ export function MapDrawer({
         limit: 80,
       })
       .then((res) => {
-        if (!controller.signal.aborted) setHistoryItems(res.items)
+        if (!controller.signal.aborted) {
+          setHistoryState({ key: historyRequestKey, items: res.items })
+        }
       })
       .catch(() => {
-        if (!controller.signal.aborted) setHistoryItems([])
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setHistoryLoading(false)
+        if (!controller.signal.aborted) {
+          setHistoryState({ key: historyRequestKey, items: [] })
+        }
       })
     return () => controller.abort()
-  }, [open, tab, connection, historyNode, metric])
+  }, [historyRequestKey, connection, historyNode, metric])
 
   const filteredNodes = useMemo(() => {
     const q = search.trim().toLocaleLowerCase('vi')
@@ -117,12 +150,13 @@ export function MapDrawer({
   const uniqueAlerts = useMemo(() => {
     const byNode = new Map<
       string,
-      { node_id: string; plot_id: string | null; kinds: string[]; count: number }
+      { alert_id: string; node_id: string; plot_id: string | null; kinds: string[]; count: number }
     >()
     for (const a of snapshot.alerts ?? []) {
       const existing = byNode.get(a.node_id)
       if (!existing) {
         byNode.set(a.node_id, {
+          alert_id: a.id,
           node_id: a.node_id,
           plot_id: a.plot_id,
           kinds: [a.kind],
@@ -135,6 +169,51 @@ export function MapDrawer({
     }
     return [...byNode.values()]
   }, [snapshot.alerts])
+
+  const chartData = useMemo(() => {
+    return [...historyItems]
+      .filter((r) => !metric.startsWith('soil_') || !depth || String(r.depth_cm) === depth)
+      .slice(0, 40)
+      .reverse()
+      .map((r) => ({
+        time: new Date(r.observed_at).toLocaleTimeString('vi-VN', {
+          hour: '2-digit',
+          minute: '2-digit',
+        }),
+        value: Number(r.value.toFixed(2)),
+        node: r.node_id,
+      }))
+  }, [historyItems, metric, depth])
+
+  async function handleAcknowledge(alertId: string) {
+    if (!connection) return
+    setAlertFeedback('')
+    try {
+      await createFieldRepository(connection).acknowledgeAlert(new AbortController().signal, alertId)
+      setAlertFeedback('Đã xác nhận cảnh báo trên máy chủ.')
+    } catch (err) {
+      setAlertFeedback(err instanceof Error ? err.message : 'Không xác nhận được cảnh báo.')
+    }
+  }
+
+  async function handleTriggerDemo(
+    scenario: 'NORMAL' | 'DROUGHT_GRADIENT' | 'LOW_SOIL_MOISTURE' | 'HIGH_AIR_TEMPERATURE' | 'SENSOR_OFFLINE',
+  ) {
+    if (!connection) return
+    setDemoBusy(true)
+    setDemoFeedback('')
+    try {
+      const res = await createFieldRepository(connection).triggerDemoScenario(
+        new AbortController().signal,
+        scenario,
+      )
+      setDemoFeedback(`Đã chạy kịch bản ${res.scenario} (${res.updated_nodes} trạm).`)
+    } catch (err) {
+      setDemoFeedback(err instanceof Error ? err.message : 'Không kích hoạt được kịch bản demo.')
+    } finally {
+      setDemoBusy(false)
+    }
+  }
 
   function handleSaveThresholds(event: FormEvent) {
     event.preventDefault()
@@ -298,30 +377,102 @@ export function MapDrawer({
                 </select>
               </label>
 
+              {connection && (
+                <div className="paw-settings-actions">
+                  <a
+                    className="paw-btn-secondary"
+                    href={createFieldRepository(connection).exportUrl({
+                      format: 'csv',
+                      nodeId: historyNode || undefined,
+                      metric,
+                    })}
+                    download
+                  >
+                    <Download size={14} /> Xuất CSV
+                  </a>
+                  <a
+                    className="paw-btn-secondary"
+                    href={createFieldRepository(connection).exportUrl({
+                      format: 'geojson',
+                      nodeId: historyNode || undefined,
+                      metric,
+                    })}
+                    download
+                  >
+                    <Download size={14} /> Xuất GeoJSON
+                  </a>
+                </div>
+              )}
+
               {historyLoading ? (
                 <p className="paw-empty-note">Đang tải lịch sử số đo…</p>
               ) : historyItems.length === 0 ? (
                 <p className="paw-empty-note">Chưa có bản ghi lịch sử phù hợp bộ lọc.</p>
               ) : (
-                <div className="paw-drawer-list">
-                  {historyItems.map((r) => (
-                    <div key={r.id} className="paw-history-row">
-                      <div>
-                        <strong>{r.node_id}</strong>
-                        <small>{displayReading(r)}</small>
+                <>
+                  {chartData.length >= 2 && (
+                    <div className="paw-chart-box" aria-label="Biểu đồ xu hướng số đo">
+                      <div className="paw-chart-head">
+                        <strong>Xu hướng {cfg.label} ({cfg.unit})</strong>
+                        <small>
+                          Ngưỡng: {thresholds[metric].min} – {thresholds[metric].max}
+                        </small>
                       </div>
-                      <span className={`paw-status-pill status-${r.status ?? r.quality}`}>
-                        {r.value} {r.unit}
-                      </span>
+                      <div style={{ width: '100%', height: 170 }}>
+                        <ResponsiveContainer width="100%" height="100%">
+                          <LineChart data={chartData} margin={{ top: 8, right: 8, left: -18, bottom: 0 }}>
+                            <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                            <XAxis dataKey="time" tick={{ fontSize: 10 }} />
+                            <YAxis tick={{ fontSize: 10 }} domain={['auto', 'auto']} />
+                            <Tooltip />
+                            <ReferenceLine
+                              y={thresholds[metric].min}
+                              stroke="#f59e0b"
+                              strokeDasharray="4 4"
+                            />
+                            <ReferenceLine
+                              y={thresholds[metric].max}
+                              stroke="#ef4444"
+                              strokeDasharray="4 4"
+                            />
+                            <Line
+                              type="monotone"
+                              dataKey="value"
+                              name={cfg.label}
+                              stroke="#059669"
+                              strokeWidth={2}
+                              dot={{ r: 2.5 }}
+                            />
+                          </LineChart>
+                        </ResponsiveContainer>
+                      </div>
                     </div>
-                  ))}
-                </div>
+                  )}
+                  <div className="paw-drawer-list">
+                    {historyItems.map((r) => (
+                      <div key={r.id} className="paw-history-row">
+                        <div>
+                          <strong>{r.node_id}</strong>
+                          <small>{displayReading(r)}</small>
+                        </div>
+                        <span className={`paw-status-pill status-${r.status ?? r.quality}`}>
+                          {r.value} {r.unit}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </>
               )}
             </div>
           )}
 
           {tab === 'alerts' && (
             <div className="paw-drawer-stack">
+              {alertFeedback && (
+                <p className="paw-settings-msg" role="status">
+                  {alertFeedback}
+                </p>
+              )}
               {uniqueAlerts.length === 0 ? (
                 <p className="paw-empty-note">
                   Không có cảnh báo nào đang mở theo ngưỡng hiện tại của khu quan trắc.
@@ -329,25 +480,30 @@ export function MapDrawer({
               ) : (
                 <div className="paw-drawer-list">
                   {uniqueAlerts.map((a) => (
-                    <button
-                      key={a.node_id}
-                      className="paw-drawer-row is-alert"
-                      onClick={() => {
-                        onSelectNode(a.node_id)
-                        onClose()
-                      }}
-                    >
-                      <div>
+                    <div key={a.node_id} className="paw-drawer-row is-alert">
+                      <button
+                        type="button"
+                        className="paw-alert-select-btn"
+                        onClick={() => {
+                          onSelectNode(a.node_id)
+                          onClose()
+                        }}
+                      >
                         <span className="paw-row-title">{a.node_id}</span>
                         <small>
                           {a.kinds.map((k) => statusBadgeLabel(k)).join(' · ')}
                           {a.plot_id ? ` · Ô ${a.plot_id}` : ''}
                         </small>
-                      </div>
-                      <span className="paw-status-pill status-warning">
-                        {a.kinds[0] ?? 'warning'}
-                      </span>
-                    </button>
+                      </button>
+                      <button
+                        type="button"
+                        className="paw-ack-btn"
+                        onClick={() => void handleAcknowledge(a.alert_id)}
+                        title="Xác nhận đã xử lý cảnh báo"
+                      >
+                        <CheckCircle2 size={14} /> Xác nhận
+                      </button>
+                    </div>
                   ))}
                 </div>
               )}
@@ -412,6 +568,51 @@ export function MapDrawer({
                   <p className="paw-empty-note">Chưa có dữ liệu nội suy cho chỉ số hiện tại.</p>
                 )}
               </div>
+
+              <div className="paw-settings-actions">
+                <button
+                  type="button"
+                  className="paw-btn-primary"
+                  onClick={() => openPrintableReport({ snapshot, metric, depth, meta })}
+                >
+                  <Printer size={14} /> Xuất báo cáo in (HTML/PDF)
+                </button>
+              </div>
+
+              {connection && (
+                <div className="paw-info-box">
+                  <h4>Bảng điều khiển Demo nhanh</h4>
+                  <p>
+                    Kích hoạt nhanh kịch bản dữ liệu trực tiếp trên 9–11 trạm để kiểm tra Kriging & cảnh báo.
+                  </p>
+                  <div className="paw-demo-grid">
+                    {(
+                      [
+                        ['NORMAL', 'Bình thường'],
+                        ['DROUGHT_GRADIENT', 'Khô hạn dốc'],
+                        ['LOW_SOIL_MOISTURE', 'Ẩm đất thấp'],
+                        ['HIGH_AIR_TEMPERATURE', 'Nhiệt cao'],
+                        ['SENSOR_OFFLINE', 'Mất kết nối'],
+                      ] as const
+                    ).map(([code, label]) => (
+                      <button
+                        key={code}
+                        type="button"
+                        className="paw-btn-secondary"
+                        disabled={demoBusy}
+                        onClick={() => void handleTriggerDemo(code)}
+                      >
+                        <Play size={12} /> {label}
+                      </button>
+                    ))}
+                  </div>
+                  {demoFeedback && (
+                    <p className="paw-settings-msg" role="status">
+                      {demoFeedback}
+                    </p>
+                  )}
+                </div>
+              )}
 
               {imagery && (
                 <div className="paw-info-box">

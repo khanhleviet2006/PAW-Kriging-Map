@@ -152,6 +152,7 @@ export type PlotClickResult = {
   unit: string
   depth_cm: number | null
   value: number | null
+  std_error?: number | null
   point_status: 'normal' | 'warning' | null
   kriging_model: string | null
   rmse: number | null

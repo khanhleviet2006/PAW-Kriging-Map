@@ -1,6 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import type { FeatureCollection, Point, Polygon } from 'geojson'
-import type { GeoJSONSource, MapMouseEvent } from 'maplibre-gl'
+import * as maplibre from 'maplibre-gl'
+import type { GeoJSONSource, ImageSource, MapMouseEvent } from 'maplibre-gl'
 import { Map, MapControls } from '../../components/mapcn/Map'
 import { useMap } from '../../components/mapcn/context'
 import type {
@@ -16,6 +17,7 @@ import {
   estimateValueOnHover,
   extractValidSamples,
   geojsonRingToLatLng,
+  getGisColorCss,
   getNodeKind,
   isPointInPolygon,
 } from './geo'
@@ -28,10 +30,14 @@ export type FieldMapProps = {
   imagery: Imagery | undefined
   metric: Metric
   depth: string
+  scale?: { min: number; max: number }
   krigingEnabled: boolean
   krigingOverlay: KrigingOverlayState | null
+  varianceEnabled?: boolean
+  varianceOverlay?: KrigingOverlayState | null
   opacity: number
   showHistoryPoints: boolean
+  showNodeLabels?: boolean
   selectedNodeId: string | undefined
   selectedPlotId: string | undefined
   clickedCoord: { lat: number; lng: number } | null
@@ -156,36 +162,31 @@ function MapLayers(props: FieldMapProps) {
       },
     })
 
-    // Vòng sáng halo trạm cảm biến (kiểu App 2: xanh lá cho đất, xanh dương cho không khí)
+    // Vòng sáng halo trạm cảm biến màu đỏ nhẹ
     map.addLayer({
       id: 'field-nodes-halo',
       type: 'circle',
       source: 'field-nodes',
       paint: {
-        'circle-radius': ['case', ['==', ['get', 'selected'], true], 22, 15],
-        'circle-color': ['case', ['==', ['get', 'kind'], 'air'], '#0284c7', '#059669'],
-        'circle-stroke-color': [
-          'case',
-          ['==', ['get', 'selected'], true],
-          '#facc15',
-          ['case', ['==', ['get', 'kind'], 'air'], '#0284c7', '#059669'],
-        ],
-        'circle-stroke-width': ['case', ['==', ['get', 'selected'], true], 3, 1],
-        'circle-opacity': ['case', ['==', ['get', 'selected'], true], 0.45, 0.3],
+        'circle-radius': ['case', ['==', ['get', 'selected'], true], 14, 10],
+        'circle-color': ['case', ['==', ['get', 'selected'], true], '#eab308', '#fca5a5'],
+        'circle-stroke-color': ['case', ['==', ['get', 'selected'], true], '#facc15', '#f87171'],
+        'circle-stroke-width': ['case', ['==', ['get', 'selected'], true], 2.5, 1],
+        'circle-opacity': ['case', ['==', ['get', 'selected'], true], 0.45, 0.28],
       },
     })
 
-    // Tâm marker trạm cảm biến
+    // Tâm marker trạm cảm biến 6px màu đỏ nhẹ
     map.addLayer({
       id: 'field-nodes-core',
       type: 'circle',
       source: 'field-nodes',
       paint: {
-        'circle-radius': ['case', ['==', ['get', 'selected'], true], 10, 8],
-        'circle-color': ['case', ['==', ['get', 'kind'], 'air'], '#0284c7', '#059669'],
+        'circle-radius': ['case', ['==', ['get', 'selected'], true], 8, 6],
+        'circle-color': '#f87171',
         'circle-stroke-color': ['case', ['==', ['get', 'selected'], true], '#fef08a', '#ffffff'],
-        'circle-stroke-width': ['case', ['==', ['get', 'selected'], true], 3, 2],
-        'circle-opacity': ['case', ['==', ['get', 'connectivity'], 'offline'], 0.55, 1],
+        'circle-stroke-width': ['case', ['==', ['get', 'selected'], true], 2.5, 1.5],
+        'circle-opacity': ['case', ['==', ['get', 'connectivity'], 'offline'], 0.55, 0.95],
       },
     })
 
@@ -294,12 +295,13 @@ function MapLayers(props: FieldMapProps) {
         'field-points',
         'field-plots-line',
         'field-plots-fill',
+        'field-kriging-variance',
         'field-kriging',
       ]
       for (const id of layerIds) {
         if (map.getLayer(id)) map.removeLayer(id)
       }
-      for (const id of [...sources, 'field-kriging']) {
+      for (const id of [...sources, 'field-kriging-variance', 'field-kriging']) {
         if (map.getSource(id)) map.removeSource(id)
       }
     }
@@ -327,23 +329,34 @@ function MapLayers(props: FieldMapProps) {
     map.addLayer({ id: 'paw-satellite', type: 'raster', source: 'paw-satellite' }, beforeLayer)
   }, [map, isLoaded, props.imagery, props.config.baseUrl, props.config.farmId])
 
-  // Lớp ảnh raster nội suy Ordinary Kriging sinh từ backend
+  // Lớp ảnh raster nội suy Ordinary Kriging sinh từ backend (cập nhật mượt không nháy bằng updateImage)
   useEffect(() => {
     if (!map || !isLoaded) return
-    if (map.getLayer('field-kriging')) map.removeLayer('field-kriging')
-    if (map.getSource('field-kriging')) map.removeSource('field-kriging')
-    if (!props.krigingEnabled || !props.krigingOverlay) return
+    if (!props.krigingEnabled || !props.krigingOverlay) {
+      if (map.getLayer('field-kriging')) map.removeLayer('field-kriging')
+      if (map.getSource('field-kriging')) map.removeSource('field-kriging')
+      return
+    }
 
     const { west, east, north, south } = props.krigingOverlay.bounds
+    const coordinates: [[number, number], [number, number], [number, number], [number, number]] = [
+      [west, north],
+      [east, north],
+      [east, south],
+      [west, south],
+    ]
+    const existing = map.getSource('field-kriging') as ImageSource | undefined
+    if (existing && typeof existing.updateImage === 'function' && map.getLayer('field-kriging')) {
+      existing.updateImage({ url: props.krigingOverlay.imageUrl, coordinates })
+      return
+    }
+
+    if (map.getLayer('field-kriging')) map.removeLayer('field-kriging')
+    if (map.getSource('field-kriging')) map.removeSource('field-kriging')
     map.addSource('field-kriging', {
       type: 'image',
       url: props.krigingOverlay.imageUrl,
-      coordinates: [
-        [west, north],
-        [east, north],
-        [east, south],
-        [west, south],
-      ],
+      coordinates,
     })
     map.addLayer(
       {
@@ -365,7 +378,55 @@ function MapLayers(props: FieldMapProps) {
     if (map.getLayer('field-kriging')) {
       map.setPaintProperty('field-kriging', 'raster-opacity', props.opacity)
     }
+    if (map.getLayer('field-kriging-variance')) {
+      map.setPaintProperty('field-kriging-variance', 'raster-opacity', Math.min(0.95, props.opacity + 0.1))
+    }
   }, [map, isLoaded, props.opacity])
+
+  // Lớp phủ vùng thiếu trạm cảm biến (sai số nội suy Kriging cao)
+  useEffect(() => {
+    if (!map || !isLoaded) return
+    if (!props.varianceEnabled || !props.varianceOverlay) {
+      if (map.getLayer('field-kriging-variance')) map.removeLayer('field-kriging-variance')
+      if (map.getSource('field-kriging-variance')) map.removeSource('field-kriging-variance')
+      return
+    }
+    const { west, east, north, south } = props.varianceOverlay.bounds
+    const coordinates: [[number, number], [number, number], [number, number], [number, number]] = [
+      [west, north],
+      [east, north],
+      [east, south],
+      [west, south],
+    ]
+    const existing = map.getSource('field-kriging-variance') as ImageSource | undefined
+    if (
+      existing &&
+      typeof existing.updateImage === 'function' &&
+      map.getLayer('field-kriging-variance')
+    ) {
+      existing.updateImage({ url: props.varianceOverlay.imageUrl, coordinates })
+      return
+    }
+    if (map.getLayer('field-kriging-variance')) map.removeLayer('field-kriging-variance')
+    if (map.getSource('field-kriging-variance')) map.removeSource('field-kriging-variance')
+    map.addSource('field-kriging-variance', {
+      type: 'image',
+      url: props.varianceOverlay.imageUrl,
+      coordinates,
+    })
+    map.addLayer(
+      {
+        id: 'field-kriging-variance',
+        type: 'raster',
+        source: 'field-kriging-variance',
+        paint: {
+          'raster-opacity': Math.min(0.95, opacityRef.current + 0.1),
+          'raster-fade-duration': 0,
+        },
+      },
+      'field-plots-fill',
+    )
+  }, [map, isLoaded, props.varianceEnabled, props.varianceOverlay])
 
   // Bật/tắt điểm đo lịch sử GPS
   useEffect(() => {
@@ -390,21 +451,43 @@ function MapLayers(props: FieldMapProps) {
     ;(map.getSource('field-plots') as GeoJSONSource | undefined)?.setData(plots)
     ;(map.getSource('field-points') as GeoJSONSource | undefined)?.setData(props.points)
 
+    const warningNodeIds = new Set(
+      (props.snapshot.alerts ?? []).map((a) => a.node_id),
+    )
+    for (const r of props.snapshot.latest) {
+      if (r.status === 'warning') warningNodeIds.add(r.node_id)
+    }
+
+    const farmScale = props.snapshot.farm.thresholds?.[props.metric]
+    const vmin = props.scale?.min ?? farmScale?.[0] ?? 40
+    const vmax = props.scale?.max ?? farmScale?.[1] ?? 70
+
     const nodesGeoJson: FeatureCollection<Point> = {
       type: 'FeatureCollection',
       features: props.snapshot.nodes
         .filter((n) => n.position)
-        .map((n) => ({
-          type: 'Feature',
-          geometry: { type: 'Point', coordinates: [n.position!.longitude, n.position!.latitude] },
-          properties: {
-            id: n.id,
-            name: n.name,
-            connectivity: n.connectivity,
-            kind: getNodeKind(n.id, props.snapshot),
-            selected: n.id === props.selectedNodeId,
-          },
-        })),
+        .map((n) => {
+          const reading = props.snapshot.latest.find(
+            (r) =>
+              r.node_id === n.id &&
+              r.metric === props.metric &&
+              (!props.metric.startsWith('soil_') || !props.depth || String(r.depth_cm) === props.depth),
+          )
+          const heatColor = reading ? getGisColorCss(reading.value, vmin, vmax) : null
+          return {
+            type: 'Feature',
+            geometry: { type: 'Point', coordinates: [n.position!.longitude, n.position!.latitude] },
+            properties: {
+              id: n.id,
+              name: n.name,
+              connectivity: n.connectivity,
+              kind: getNodeKind(n.id, props.snapshot),
+              alert: warningNodeIds.has(n.id),
+              heatColor,
+              selected: n.id === props.selectedNodeId,
+            },
+          }
+        }),
     }
     ;(map.getSource('field-nodes') as GeoJSONSource | undefined)?.setData(nodesGeoJson)
 
@@ -421,7 +504,78 @@ function MapLayers(props: FieldMapProps) {
         : [],
     }
     ;(map.getSource('field-click-point') as GeoJSONSource | undefined)?.setData(clickGeoJson)
-  }, [map, isLoaded, props.snapshot, props.points, props.selectedNodeId, props.selectedPlotId, props.clickedCoord])
+  }, [
+    map,
+    isLoaded,
+    props.snapshot,
+    props.points,
+    props.metric,
+    props.depth,
+    props.scale,
+    props.selectedNodeId,
+    props.selectedPlotId,
+    props.clickedCoord,
+  ])
+
+  // Nhãn tên trạm & giá trị đo trực tiếp trên bản đồ (100% offline, không cần font glyph CDN)
+  useEffect(() => {
+    if (!map || !isLoaded || props.showNodeLabels === false) return
+    if (typeof maplibre.Marker !== 'function') return
+
+    const warningIds = new Set((props.snapshot.alerts ?? []).map((a) => a.node_id))
+    const markers: maplibre.Marker[] = []
+
+    for (const node of props.snapshot.nodes) {
+      if (!node.position) continue
+      const kind = getNodeKind(node.id, props.snapshot)
+      const readings = props.snapshot.latest.filter((r) => r.node_id === node.id)
+      const matchMetric = readings.find(
+        (r) =>
+          r.metric === props.metric &&
+          (!props.metric.startsWith('soil_') || !props.depth || String(r.depth_cm) === props.depth),
+      )
+      const reading = matchMetric ?? readings[0]
+      const isOffline = node.connectivity === 'offline'
+      const isWarning = warningIds.has(node.id) || reading?.status === 'warning'
+      const isSelected = node.id === props.selectedNodeId
+
+      const btn = document.createElement('button')
+      btn.type = 'button'
+      btn.className = [
+        'paw-node-badge',
+        kind === 'air' ? 'is-air' : 'is-soil',
+        isWarning ? 'is-warning' : '',
+        isOffline ? 'is-offline' : '',
+        isSelected ? 'is-selected' : '',
+      ]
+        .filter(Boolean)
+        .join(' ')
+      btn.setAttribute('aria-label', `Trạm ${node.name}`)
+
+      const nameEl = document.createElement('span')
+      nameEl.className = 'paw-node-badge-id'
+      nameEl.textContent = node.id
+      btn.appendChild(nameEl)
+
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation()
+        latestRef.current.onSelectNode(node.id)
+      })
+
+      const marker = new maplibre.Marker({
+        element: btn,
+        anchor: 'bottom',
+        offset: [0, -14],
+      })
+        .setLngLat([node.position.longitude, node.position.latitude])
+        .addTo(map)
+      markers.push(marker)
+    }
+
+    return () => {
+      for (const marker of markers) marker.remove()
+    }
+  }, [map, isLoaded, props.snapshot, props.metric, props.depth, props.selectedNodeId, props.showNodeLabels])
 
   // Di chuyển camera khi người dùng chọn một trạm từ ngăn kéo tìm kiếm
   useEffect(() => {
@@ -435,7 +589,7 @@ function MapLayers(props: FieldMapProps) {
     }
   }, [map, isLoaded, props.focusTarget])
 
-  function fit() {
+  function fit(animate = false) {
     const coords: number[][] = []
     for (const p of props.snapshot.plots) {
       for (const ring of p.geometry.coordinates) coords.push(...ring)
@@ -457,18 +611,18 @@ function MapLayers(props: FieldMapProps) {
         [Math.min(...xs), Math.min(...ys)],
         [Math.max(...xs), Math.max(...ys)],
       ],
-      { padding: { top: 96, bottom: 96, left: 64, right: 64 }, maxZoom: 19, duration: 0 },
+      { padding: { top: 96, bottom: 96, left: 64, right: 64 }, maxZoom: 19, duration: animate ? 450 : 0 },
     )
     return true
   }
 
   useEffect(() => {
-    if (map && isLoaded && !fitted.current) fitted.current = fit()
+    if (map && isLoaded && !fitted.current) fitted.current = fit(false)
   })
 
   return (
     <>
-      <MapControls onFit={fit} />
+      <MapControls onFit={() => fit(true)} />
       {cameraStatus && <span className="field-camera-status">{cameraStatus}</span>}
     </>
   )

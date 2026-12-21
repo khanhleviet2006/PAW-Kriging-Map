@@ -15,7 +15,11 @@ htmlcov/
 .DS_Store
 *.secrets.json
 gateway-outbox/
-data/
+data/*
+!data/imagery/
+data/imagery/*
+!data/imagery/ban-do-6.mbtiles
 *.tif
 *.tiff
 *.mbtiles
+!data/imagery/ban-do-6.mbtiles

@@ -1,9 +1,11 @@
 import asyncio
 import base64
+import csv
+import io
 import json
 import secrets
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime
 from typing import Annotated, Literal
 
@@ -19,10 +21,11 @@ from .auth import Principal, authenticate, deployment_viewer, digest
 from .config import Settings
 from .db import database, now, utc
 from .field_map import field_payload, point_collection
-from .imagery import close_all_imagery_connections, router as imagery_router
+from .imagery import close_all_imagery_connections
+from .imagery import router as imagery_router
 from .kriging_service import (
     RASTER_ALPHA,
-    calculate_kriging,
+    calculate_kriging_with_error,
     compute_plot_summary,
     generate_kriging_raster_png,
     geojson_polygon_to_latlng_ring,
@@ -31,6 +34,7 @@ from .kriging_service import (
     resolve_scale,
     select_single_best_kriging,
 )
+from .monitor import tick as monitor_tick
 from .responses import AckOut, DeploymentOut, HistoryOut, SnapshotOut
 from .schemas import (
     DEFAULT_THRESHOLDS,
@@ -66,7 +70,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_):
+        monitor_task: asyncio.Task[None] | None = None
+        if config.monitor_enabled:
+            async def _monitor_loop() -> None:
+                while True:
+                    try:
+                        await asyncio.to_thread(monitor_tick, sessions, config, clock())
+                    except Exception:
+                        pass
+                    await asyncio.sleep(config.monitor_interval_seconds)
+
+            monitor_task = asyncio.create_task(_monitor_loop())
         yield
+        if monitor_task is not None:
+            monitor_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await monitor_task
         close_all_imagery_connections()
         engine.dispose()
 
@@ -95,6 +114,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "X-Sample-Count",
             "X-Scale-Min",
             "X-Scale-Max",
+            "Content-Disposition",
         ],
     )
 
@@ -365,11 +385,63 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return point_collection(session, farm_id, limit, after)
 
 
+    def _historical_samples(
+        farm_id: str,
+        metric: Literal["air_temperature", "air_humidity", "soil_moisture", "soil_ph"],
+        depth_cm: float | None,
+        at: datetime,
+    ) -> list[dict]:
+        if at.tzinfo is None:
+            raise HTTPException(422, "Thời gian truy vấn cần UTC offset")
+        target_utc = utc(at)
+        with sessions() as session:
+            query = select(m.Measurement).where(
+                m.Measurement.farm_id == farm_id,
+                m.Measurement.metric == metric,
+                m.Measurement.quality == "valid",
+                m.Measurement.observed_at <= target_utc,
+            )
+            if metric.startswith("soil_") and depth_cm is not None:
+                query = query.where(m.Measurement.depth_cm == depth_cm)
+            rows = list(
+                session.scalars(
+                    query.order_by(m.Measurement.observed_at.desc(), m.Measurement.id.desc())
+                )
+            )
+            latest_by_node: dict[str, m.Measurement] = {}
+            for r in rows:
+                if r.node_id not in latest_by_node:
+                    latest_by_node[r.node_id] = r
+            dep_ids = {r.deployment_id for r in latest_by_node.values() if r.deployment_id}
+            dep_coords: dict[str, tuple[float, float]] = {}
+            if dep_ids:
+                dep_rows = session.execute(
+                    select(m.Deployment.id, m.Position.latitude, m.Position.longitude)
+                    .join(m.Position, m.Deployment.position_id == m.Position.id)
+                    .where(m.Deployment.id.in_(dep_ids))
+                ).all()
+                dep_coords = {row[0]: (float(row[1]), float(row[2])) for row in dep_rows}
+
+            samples = []
+            for nid, r in latest_by_node.items():
+                coords = dep_coords.get(r.deployment_id) if r.deployment_id else None
+                if coords is not None:
+                    samples.append(
+                        {
+                            "id": nid,
+                            "lat": coords[0],
+                            "lng": coords[1],
+                            "value": float(r.value),
+                        }
+                    )
+            return samples
+
     def _kriging_context(
         farm_id: str,
         metric: Literal["air_temperature", "air_humidity", "soil_moisture", "soil_ph"],
         depth_cm: float | None,
         plot_id: str | None = None,
+        at: datetime | None = None,
     ):
         data = read_snapshot(farm_id)
         plots = data["plots"]
@@ -380,6 +452,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             for p in plots
             if (ring := geojson_polygon_to_latlng_ring(p["geometry"])) and len(ring) >= 3
         ]
+
+        if at is not None:
+            samples = _historical_samples(farm_id, metric, depth_cm, at)
+            vmin, vmax = resolve_scale(metric, data["farm"].get("thresholds"))
+            return data, plots, polygons, samples, vmin, vmax
 
         samples = []
         seen_ids = set()
@@ -431,9 +508,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         plot_id: str | None = None,
         vmin: float | None = None,
         vmax: float | None = None,
+        at: datetime | None = None,
     ):
         actor.require(farm_id, "viewer", "operator")
-        data, _, polygons, samples, default_vmin, default_vmax = _kriging_context(farm_id, metric, depth_cm, plot_id)
+        data, _, polygons, samples, default_vmin, default_vmax = _kriging_context(
+            farm_id, metric, depth_cm, plot_id, at=at
+        )
         if vmin is None or vmax is None or vmax <= vmin:
             vmin, vmax = default_vmin, default_vmax
         bounds = get_polygons_bounds(polygons)
@@ -450,7 +530,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "best_rmse": bundle["best_rmse"] if bundle else None,
             "rmses": bundle["rmses"] if bundle else {},
             "engine": bundle["engine"] if bundle else None,
-            "reference_time": data["reference_time"],
+            "reference_time": utc(at).isoformat() if at is not None else data["reference_time"],
         }
 
     @app.get("/v1/farms/{farm_id}/interpolation/raster.png")
@@ -464,9 +544,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         alpha: int = Query(RASTER_ALPHA, ge=0, le=255),
         vmin: float | None = None,
         vmax: float | None = None,
+        mode: Literal["value", "variance"] = "value",
+        at: datetime | None = None,
     ):
         actor.require(farm_id, "viewer", "operator")
-        _, _, polygons, samples, default_vmin, default_vmax = _kriging_context(farm_id, metric, depth_cm, plot_id)
+        _, _, polygons, samples, default_vmin, default_vmax = _kriging_context(
+            farm_id, metric, depth_cm, plot_id, at=at
+        )
         if vmin is None or vmax is None or vmax <= vmin:
             vmin, vmax = default_vmin, default_vmax
         png_bytes, bounds, bundle = generate_kriging_raster_png(
@@ -477,6 +561,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             vmin=vmin,
             vmax=vmax,
             alpha=alpha,
+            mode=mode,
         )
         headers = {
             "Cache-Control": "private, max-age=30",
@@ -505,9 +590,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lng: float = Query(..., ge=-180, le=180),
         metric: Literal["air_temperature", "air_humidity", "soil_moisture", "soil_ph"] = "soil_moisture",
         depth_cm: float | None = Query(None, ge=0, le=300),
+        at: datetime | None = None,
     ):
         actor.require(farm_id, "viewer", "operator")
-        data, plots, polygons, samples, vmin, vmax = _kriging_context(farm_id, metric, depth_cm)
+        data, plots, polygons, samples, vmin, vmax = _kriging_context(
+            farm_id, metric, depth_cm, at=at
+        )
 
         matched_plot = None
         for p in plots:
@@ -525,6 +613,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "unit": UNITS[metric],
                 "depth_cm": depth_cm,
                 "value": None,
+                "std_error": None,
                 "point_status": None,
                 "kriging_model": None,
                 "rmse": None,
@@ -535,8 +624,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "plot": None,
             }
 
-        value, bundle = calculate_kriging(lat, lng, samples, polygons)
+        value, std_err, bundle = calculate_kriging_with_error(lat, lng, samples, polygons)
         rounded_val = round(float(value), 1) if value is not None else None
+        rounded_err = round(float(std_err), 2) if std_err is not None else None
         low, high = data["farm"]["thresholds"][metric]
         point_status = None
         if rounded_val is not None:
@@ -551,6 +641,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "unit": UNITS[metric],
             "depth_cm": depth_cm,
             "value": rounded_val,
+            "std_error": rounded_err,
             "point_status": point_status,
             "kriging_model": bundle["model"] if bundle else None,
             "rmse": bundle.get("best_rmse") if bundle else None,
@@ -612,6 +703,78 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             alert.acknowledged_at, alert.acknowledged_by = clock(), actor.id
         publish(session, farm_id, "alert.acknowledged", alert_id=alert.id)
         return {"id": alert.id, "acknowledged_at": utc(alert.acknowledged_at).isoformat()}
+
+    @app.post("/v1/farms/{farm_id}/demo/scenario")
+    def trigger_demo_scenario(
+        farm_id: str,
+        actor: Actor,
+        session: DB,
+        scenario: Literal[
+            "NORMAL",
+            "DROUGHT_GRADIENT",
+            "LOW_SOIL_MOISTURE",
+            "HIGH_AIR_TEMPERATURE",
+            "SENSOR_OFFLINE",
+        ] = "NORMAL",
+        target_node: str = "NODE-09",
+    ):
+        if not config.demo_controls_enabled:
+            raise HTTPException(403, "Bảng điều khiển demo chưa được bật trên máy chủ")
+        actor.require(farm_id, "viewer", "operator")
+        farm = lock_farm(session, farm_id)
+        current = clock()
+        nodes = list(session.scalars(select(m.Node).where(m.Node.farm_id == farm_id)))
+        updated_nodes = 0
+        for idx, node in enumerate(nodes):
+            dep = active_deployment(session, node.id)
+            if not dep:
+                continue
+            if scenario == "SENSOR_OFFLINE" and node.id == target_node:
+                from datetime import timedelta
+
+                node.last_seen_at = current - timedelta(seconds=config.offline_after_seconds + 120)
+                continue
+            node.last_seen_at = current
+            sensors = list(session.scalars(select(m.Sensor).where(m.Sensor.node_id == node.id)))
+            for sensor in sensors:
+                val: float
+                if sensor.metric == "soil_moisture":
+                    base = 54.0 + ((idx % 4) - 1.5) * 4.5
+                    if scenario == "DROUGHT_GRADIENT":
+                        val = 31.0 + idx * 3.8
+                    elif scenario == "LOW_SOIL_MOISTURE" and node.id == target_node:
+                        val = 30.5
+                    else:
+                        val = base
+                    val = round(max(15.0, min(85.0, val)), 1)
+                elif sensor.metric == "air_temperature":
+                    val = 35.8 if scenario == "HIGH_AIR_TEMPERATURE" else round(27.5 + (idx % 3) * 1.1, 1)
+                elif sensor.metric == "air_humidity":
+                    val = round(74.0 - (idx % 3) * 3.5, 1)
+                else:
+                    val = round(6.2 + (idx % 4) * 0.15, 2)
+                session.add(
+                    m.Measurement(
+                        farm_id=farm_id,
+                        node_id=node.id,
+                        sensor_id=sensor.id,
+                        deployment_id=dep.id,
+                        plot_id=dep.plot_id,
+                        metric=sensor.metric,
+                        unit=sensor.unit,
+                        depth_cm=sensor.depth_cm,
+                        value=val,
+                        calibrated=sensor.calibrated,
+                        quality="valid",
+                        phase="PRE_PAW",
+                        source=farm.source,
+                        observed_at=current,
+                        received_at=current,
+                    )
+                )
+            updated_nodes += 1
+        publish(session, farm_id, "demo.scenario", scenario=scenario)
+        return {"farm_id": farm_id, "scenario": scenario, "updated_nodes": updated_nodes}
 
     @app.get("/v1/farms/{farm_id}/measurements", response_model=HistoryOut)
     def history(
@@ -684,6 +847,131 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             else None
         )
         return {"items": [measurement_json(r) for r in rows], "next_cursor": next_cursor}
+
+    @app.get("/v1/farms/{farm_id}/measurements/export")
+    def export_measurements(
+        farm_id: str,
+        actor: Actor,
+        session: DB,
+        format: Literal["csv", "geojson"] = "csv",
+        node_id: str | None = None,
+        plot_id: str | None = None,
+        metric: Literal["air_temperature", "air_humidity", "soil_moisture", "soil_ph"]
+        | None = None,
+        depth_cm: float | None = Query(None, ge=0, le=300),
+        limit: int = Query(1000, ge=1, le=5000),
+    ):
+        actor.require(farm_id, "viewer", "operator")
+        require(session, m.Farm, farm_id)
+        query = select(m.Measurement).where(m.Measurement.farm_id == farm_id)
+        for field, value in {
+            "node_id": node_id,
+            "plot_id": plot_id,
+            "metric": metric,
+            "depth_cm": depth_cm,
+        }.items():
+            if value is not None:
+                query = query.where(getattr(m.Measurement, field) == value)
+        rows = list(
+            session.scalars(
+                query.order_by(m.Measurement.observed_at.desc(), m.Measurement.id.desc()).limit(
+                    limit
+                )
+            )
+        )
+        dep_ids = {r.deployment_id for r in rows if r.deployment_id}
+        dep_coords: dict[str, tuple[float, float]] = {}
+        if dep_ids:
+            dep_rows = session.execute(
+                select(m.Deployment.id, m.Position.latitude, m.Position.longitude)
+                .join(m.Position, m.Deployment.position_id == m.Position.id)
+                .where(m.Deployment.id.in_(dep_ids))
+            ).all()
+            dep_coords = {row[0]: (float(row[1]), float(row[2])) for row in dep_rows}
+
+        safe_farm = "".join(c if c.isalnum() or c in "-_" else "_" for c in farm_id)
+        if format == "geojson":
+            features = []
+            for r in rows:
+                coords = dep_coords.get(r.deployment_id) if r.deployment_id else None
+                item = measurement_json(r)
+                features.append(
+                    {
+                        "type": "Feature",
+                        "id": r.id,
+                        "geometry": {
+                            "type": "Point",
+                            "coordinates": [coords[1], coords[0]],
+                        }
+                        if coords
+                        else None,
+                        "properties": item,
+                    }
+                )
+            payload = {
+                "type": "FeatureCollection",
+                "farm_id": farm_id,
+                "count": len(features),
+                "features": features,
+            }
+            return Response(
+                content=json.dumps(payload, ensure_ascii=False, indent=2),
+                media_type="application/geo+json; charset=utf-8",
+                headers={
+                    "Content-Disposition": f'attachment; filename="{safe_farm}-measurements.geojson"',
+                    "Cache-Control": "no-store",
+                },
+            )
+
+        buf = io.StringIO()
+        buf.write("\ufeff")
+        writer = csv.writer(buf)
+        writer.writerow(
+            [
+                "id",
+                "observed_at",
+                "node_id",
+                "plot_id",
+                "sensor_id",
+                "metric",
+                "depth_cm",
+                "value",
+                "unit",
+                "quality",
+                "phase",
+                "source",
+                "latitude",
+                "longitude",
+            ]
+        )
+        for r in rows:
+            coords = dep_coords.get(r.deployment_id) if r.deployment_id else None
+            writer.writerow(
+                [
+                    r.id,
+                    utc(r.observed_at).isoformat(),
+                    r.node_id,
+                    r.plot_id or "",
+                    r.sensor_id,
+                    r.metric,
+                    "" if r.depth_cm is None else r.depth_cm,
+                    r.value,
+                    r.unit,
+                    r.quality,
+                    r.phase,
+                    r.source,
+                    "" if coords is None else coords[0],
+                    "" if coords is None else coords[1],
+                ]
+            )
+        return Response(
+            content=buf.getvalue().encode("utf-8"),
+            media_type="text/csv; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="{safe_farm}-measurements.csv"',
+                "Cache-Control": "no-store",
+            },
+        )
 
     @app.get("/v1/farms/{farm_id}/events", response_class=StreamingResponse)
     async def events(

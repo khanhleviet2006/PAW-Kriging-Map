@@ -3534,3 +3534,226 @@ th {
   border-radius: 8px;
   padding: 6px 10px;
 }
+
+/* Nhãn tên trạm & giá trị đo trực tiếp trên bản đồ offline */
+.paw-node-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1.5px solid rgba(5, 150, 105, 0.75);
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(6px);
+  color: #0f172a;
+  font-size: 0.7rem;
+  line-height: 1.2;
+  white-space: nowrap;
+  box-shadow: 0 3px 10px rgba(15, 23, 42, 0.22);
+  cursor: pointer;
+  transition: transform 0.14s ease, box-shadow 0.14s ease, border-color 0.14s ease;
+}
+
+.paw-node-badge:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 6px 14px rgba(15, 23, 42, 0.28);
+}
+
+.paw-node-badge-id {
+  font-weight: 700;
+  color: #334155;
+}
+
+.paw-node-badge-val {
+  font-weight: 800;
+  color: #047857;
+}
+
+.paw-node-badge.is-air {
+  border-color: rgba(2, 132, 199, 0.8);
+}
+
+.paw-node-badge.is-air .paw-node-badge-val {
+  color: #0369a1;
+}
+
+.paw-node-badge.is-warning {
+  border-color: #dc2626;
+  background: rgba(254, 242, 242, 0.96);
+}
+
+.paw-node-badge.is-warning .paw-node-badge-val {
+  color: #b91c1c;
+}
+
+.paw-node-badge.is-offline {
+  border-color: #94a3b8;
+  background: rgba(241, 245, 249, 0.9);
+  opacity: 0.78;
+}
+
+.paw-node-badge.is-offline .paw-node-badge-val {
+  color: #64748b;
+}
+
+.paw-node-badge.is-selected {
+  border-color: #eab308;
+  box-shadow: 0 0 0 3px rgba(250, 204, 21, 0.45), 0 6px 14px rgba(15, 23, 42, 0.28);
+}
+
+.paw-point-stderr {
+  display: block;
+  margin-top: 2px;
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: #475569;
+}
+
+/* Thước tỷ lệ mét trên bản đồ toàn màn hình */
+.paw-fullscreen-stage .maplibregl-ctrl-bottom-right {
+  right: 66px;
+  bottom: 24px;
+}
+
+.paw-fullscreen-stage .maplibregl-ctrl-scale {
+  background: rgba(255, 255, 255, 0.88);
+  border-color: #334155;
+  color: #0f172a;
+  font-size: 0.7rem;
+  font-weight: 600;
+  border-radius: 0 0 4px 4px;
+  padding: 1px 6px;
+}
+
+.paw-fullscreen-stage .field-camera-status {
+  bottom: 54px;
+}
+
+/* Biểu đồ xu hướng Recharts & nút xác nhận cảnh báo / Demo nhanh */
+.paw-chart-box {
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  padding: 10px;
+}
+
+.paw-chart-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 6px;
+  font-size: 0.78rem;
+}
+
+.paw-chart-head small {
+  color: #64748b;
+}
+
+.paw-alert-select-btn {
+  flex: 1;
+  background: none;
+  border: none;
+  text-align: left;
+  padding: 0;
+  cursor: pointer;
+}
+
+.paw-ack-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 9px;
+  border-radius: 8px;
+  border: 1px solid #059669;
+  background: #ecfdf5;
+  color: #047857;
+  font-size: 0.74rem;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.paw-ack-btn:hover {
+  background: #d1fae5;
+}
+
+.paw-demo-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.paw-card-footer-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.paw-card-footer-actions .paw-clear-action {
+  flex: 1;
+}
+
+/* Thanh tua thời gian 24h */
+.paw-time-slider-card {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(203, 213, 225, 0.9);
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.12);
+  font-size: 0.75rem;
+  color: #334155;
+}
+
+.paw-time-slider-card input[type='range'] {
+  width: 110px;
+  accent-color: #059669;
+}
+
+.paw-time-play-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  display: grid;
+  place-items: center;
+  color: #047857;
+  cursor: pointer;
+}
+
+.paw-time-label {
+  min-width: 52px;
+  font-weight: 700;
+  color: #0f172a;
+  text-align: right;
+}
+
+/* Hộp thoại đăng nhập LAN / Bearer Token */
+.paw-lan-auth-card {
+  width: min(390px, 92vw);
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 16px;
+  padding: 22px;
+  box-shadow: 0 18px 40px rgba(15, 23, 42, 0.14);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  text-align: left;
+}
+
+.paw-lan-auth-card h1 {
+  margin: 0;
+  font-size: 1.05rem;
+}
+
+.paw-lan-auth-card input {
+  min-height: 38px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid #cbd5e1;
+}

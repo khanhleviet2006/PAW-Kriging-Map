@@ -20,7 +20,12 @@ def env(tmp_path):
         )
     app = create_app(
         Settings(
-            admin_token=ADMIN, database_url=url, stabilization_seconds=120, sse_poll_seconds=0.05
+            _env_file=None,
+            admin_token=ADMIN,
+            database_url=url,
+            stabilization_seconds=120,
+            sse_poll_seconds=0.05,
+            imagery_dir=tmp_path / "imagery",
         )
     )
     Base.metadata.drop_all(app.state.engine)

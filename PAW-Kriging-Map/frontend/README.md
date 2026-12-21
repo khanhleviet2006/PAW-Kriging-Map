@@ -1,3 +1,5 @@
+> **Hướng dẫn hợp nhất mới nhất:** Xem [README gốc](../README.md) cho bản PAW Kriging Map (`Start-PAW.cmd`, nội suy Ordinary Kriging, xuất CSV/GeoJSON và `Run-Tests.cmd`). Các tài liệu `docs/T0`–`T8B` (có nhắc Google Maps ở bản cũ) chỉ lưu lịch sử; bản hiện hành chỉ dùng bản đồ vệ tinh offline MapLibre + API backend.
+
 > Luồng hiện tại: [Khởi động không cần thao tác](docs/ZERO_INTERACTION_STARTUP.md). Hướng dẫn nhập khu/mã truy cập trong tài liệu cũ đã được thay thế.
 
 # PAW — Giám sát môi trường trước tưới

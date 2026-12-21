@@ -6,10 +6,16 @@ import { checkSnapshot, parseEvent } from '../src/features/field-map/repository'
 import { formatDMS, isPointInPolygon } from '../src/features/field-map/geo'
 import type { Snapshot, Points, Imagery } from '../src/features/field-map/types'
 
-const state = vi.hoisted(() => ({ maps: [] as unknown[], removed: vi.fn() }))
+const state = vi.hoisted(() => ({
+  maps: [] as unknown[],
+  removed: vi.fn(),
+  markers: [] as { element: HTMLElement; removed: boolean }[],
+  controls: 0,
+}))
 const { FakeMap } = vi.hoisted(() => {
   class FakeSource {
     setData = vi.fn()
+    updateImage = vi.fn()
   }
   class FakeMap {
     sources = new globalThis.Map<string, FakeSource>()
@@ -30,6 +36,10 @@ const { FakeMap } = vi.hoisted(() => {
     resize() {}
     zoomIn() {}
     zoomOut() {}
+    resetNorth = vi.fn()
+    addControl() {
+      state.controls += 1
+    }
     fitBounds = vi.fn()
     easeTo = vi.fn()
     queryRenderedFeatures = vi.fn(() => [])
@@ -69,6 +79,23 @@ vi.mock('maplibre-gl', () => ({
     on(name: string, ...args: unknown[]) {
       if (name === 'load') this.loaded = args[0] as () => void
       return super.on(name)
+    }
+  },
+  ScaleControl: class {},
+  Marker: class {
+    record: { element: HTMLElement; removed: boolean }
+    constructor(opts?: { element?: HTMLElement }) {
+      this.record = { element: opts?.element ?? document.createElement('div'), removed: false }
+      state.markers.push(this.record)
+    }
+    setLngLat() {
+      return this
+    }
+    addTo() {
+      return this
+    }
+    remove() {
+      this.record.removed = true
     }
   },
   Popup: class {
@@ -211,6 +238,8 @@ describe('FieldMap + Kriging overlay', () => {
     expect(map.layers.has('field-kriging')).toBe(true)
     expect(map.layers.has('field-plots-fill')).toBe(true)
     expect(map.layers.has('field-nodes-core')).toBe(true)
+    expect(state.controls).toBeGreaterThanOrEqual(1)
+    expect(state.markers.some((m) => m.element.textContent?.includes('NODE-01'))).toBe(true)
     unmount()
     expect(state.removed).toHaveBeenCalled()
   })

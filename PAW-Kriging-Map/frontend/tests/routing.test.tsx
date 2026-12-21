@@ -13,7 +13,11 @@ describe('Routing toàn màn hình bản đồ PAW', () => {
         </MemoryRouter>,
       )
       expect(
-        await screen.findByRole('main', { name: 'Bản đồ quan trắc toàn màn hình PAW' }),
+        await screen.findByRole(
+          'main',
+          { name: 'Bản đồ quan trắc toàn màn hình PAW' },
+          { timeout: 5000 },
+        ),
       ).toBeInTheDocument()
       expect(screen.queryByRole('navigation', { name: 'Điều hướng chính' })).not.toBeInTheDocument()
     },

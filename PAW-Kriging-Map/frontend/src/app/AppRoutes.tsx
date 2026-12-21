@@ -7,6 +7,7 @@ import { PreferencesProvider } from './PreferencesProvider'
 import { AppShell } from '../components/layout/AppShell'
 import { HistoryPage } from '../pages/HistoryPage'
 import { AlertsPage } from '../pages/AlertsPage'
+import { SettingsPage } from '../pages/SettingsPage'
 
 const FieldMapPage = lazy(() =>
   import('../pages/FieldMapPage').then((m) => ({ default: m.FieldMapPage })),
@@ -38,6 +39,7 @@ export function AppRoutes() {
             <Route path="history" element={<HistoryPage />} />
             <Route path="alerts" element={<AlertsPage />} />
             {import.meta.env.DEV && <Route path="dev/simulation" element={<SimulationPage />} />}
+            {import.meta.env.DEV && <Route path="dev/settings" element={<SettingsPage />} />}
             <Route path="settings" element={<Navigate to="/map?panel=settings" replace />} />
             <Route
               path="*"

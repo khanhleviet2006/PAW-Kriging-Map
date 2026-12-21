@@ -30,6 +30,9 @@ class Settings(BaseSettings):
     stabilization_seconds: int = Field(default=120, ge=0)
     offline_after_seconds: int = Field(default=1800, gt=0)
     sse_poll_seconds: float = Field(default=1, ge=0.05, le=30)
+    monitor_enabled: bool = False
+    monitor_interval_seconds: float = Field(default=15.0, ge=1.0, le=3600.0)
+    demo_controls_enabled: bool = False
 
     @field_validator("admin_token")
     @classmethod

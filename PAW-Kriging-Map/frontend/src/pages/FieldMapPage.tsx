@@ -2,12 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { usePreferences } from '../app/preferences'
 import {
+  Activity,
   Bell,
   ChartNoAxesCombined,
   Cpu,
   Crosshair,
   Droplets,
   Eye,
+  KeyRound,
   Layers,
   MapPin,
   Radio,
@@ -20,7 +22,10 @@ import { MapDrawer } from '../features/field-map/MapDrawer'
 import type { DrawerTab } from '../features/field-map/MapDrawer'
 import {
   bootstrapViewer,
+  clearLanAuth,
   createFieldRepository,
+  saveLanAuth,
+  ViewerAuthRequiredError,
   waitForRetry,
 } from '../features/field-map/repository'
 import { EMPTY, filterPoints, mergePoints } from '../features/field-map/data'
@@ -57,42 +62,52 @@ export function FieldMapPage() {
   const [metric, setMetric] = useState<Metric>('soil_moisture')
   const [depth, setDepth] = useState('20')
   const [krigingEnabled, setKrigingEnabled] = useState(true)
+  const [varianceEnabled, setVarianceEnabled] = useState(false)
   const [opacity, setOpacity] = useState(0.8)
   const [showHistoryPoints, setShowHistoryPoints] = useState(false)
+  const [showNodeLabels, setShowNodeLabels] = useState(false)
   const [controlsExpanded, setControlsExpanded] = useState(false)
 
-  // Lớp ảnh raster Kriging & metadata mô hình LOOCV
+  // Hộp thoại nhập Bearer token khi truy cập qua LAN/Production
+  const [authRequired, setAuthRequired] = useState(false)
+  const [authNonce, setAuthNonce] = useState(0)
+  const [lanFarmId, setLanFarmId] = useState('DOI-CHE')
+  const [lanToken, setLanToken] = useState('')
+
+  // Lớp ảnh raster Kriging, lớp sai số & metadata mô hình LOOCV
   const [krigingOverlay, setKrigingOverlay] = useState<KrigingOverlayState | null>(null)
+  const [varianceOverlay, setVarianceOverlay] = useState<KrigingOverlayState | null>(null)
   const [krigingMeta, setKrigingMeta] = useState<InterpolationMeta | null>(null)
   const blobUrlRef = useRef<string | null>(null)
+  const varianceBlobUrlRef = useRef<string | null>(null)
 
   // Trạng thái tương tác bấm trạm / bấm ô đất / rê chuột HUD
   const [selectedNodeId, setSelectedNodeId] = useState<string>()
   const [selectedPlotId, setSelectedPlotId] = useState<string>()
   const [clickedCoord, setClickedCoord] = useState<{ lat: number; lng: number } | null>(null)
-  const [plotResult, setPlotResult] = useState<PlotClickResult | null>(null)
-  const [plotLoading, setPlotLoading] = useState(false)
+  const [plotState, setPlotState] = useState<{
+    key: string | null
+    result: PlotClickResult | null
+  }>({ key: null, result: null })
   const [hover, setHover] = useState<HoverState | null>(null)
   const [focusTarget, setFocusTarget] = useState<{ lat: number; lng: number; nonce: number } | null>(
     null,
   )
 
   // Ngăn kéo trượt cho các tính năng phụ của App 1 (Trạm, Lịch sử, Cảnh báo, Thống kê Kriging)
-  const initialPanel = searchParams.get('panel') as DrawerTab | null
-  const [drawerOpen, setDrawerOpen] = useState(
-    Boolean(initialPanel && VALID_PANELS.includes(initialPanel)),
-  )
-  const [drawerTab, setDrawerTab] = useState<DrawerTab>(
-    initialPanel && VALID_PANELS.includes(initialPanel) ? initialPanel : 'nodes',
-  )
+  const urlPanel = searchParams.get('panel') as DrawerTab | null
+  const validUrlPanel = urlPanel && VALID_PANELS.includes(urlPanel) ? urlPanel : null
+  const [lastUrlPanel, setLastUrlPanel] = useState<DrawerTab | null>(validUrlPanel)
+  const [drawerOpen, setDrawerOpen] = useState(Boolean(validUrlPanel))
+  const [drawerTab, setDrawerTab] = useState<DrawerTab>(validUrlPanel ?? 'nodes')
 
-  useEffect(() => {
-    const p = searchParams.get('panel') as DrawerTab | null
-    if (p && VALID_PANELS.includes(p)) {
-      setDrawerTab(p)
+  if (validUrlPanel !== lastUrlPanel) {
+    setLastUrlPanel(validUrlPanel)
+    if (validUrlPanel) {
+      setDrawerTab(validUrlPanel)
       setDrawerOpen(true)
     }
-  }, [searchParams])
+  }
 
   // Kết nối API + SSE realtime của App 1
   useEffect(() => {
@@ -157,6 +172,13 @@ export function FieldMapPage() {
           }, data.cursor)
         } catch (err) {
           if (signal.aborted) return
+          if (err instanceof ViewerAuthRequiredError) {
+            setAuthRequired(true)
+            setStreamLive(false)
+            setStatus('Yêu cầu xác thực LAN')
+            setError('')
+            return
+          }
           setStreamLive(false)
           setStatus('Mất kết nối — đang thử lại…')
           setError(err instanceof Error ? err.message : 'Không kết nối được máy chủ PAW.')
@@ -167,7 +189,7 @@ export function FieldMapPage() {
 
     void start()
     return () => controller.abort()
-  }, [])
+  }, [authNonce])
 
   // Tự động chọn độ sâu hợp lệ khi snapshot vừa nạp hoặc khi đổi chỉ số
   const depths = useMemo(
@@ -182,14 +204,13 @@ export function FieldMapPage() {
     [snapshot, metric],
   )
 
-  useEffect(() => {
-    if (!metric.startsWith('soil_') || depths.length === 0) return
-    if (!depths.some((d) => String(d) === depth)) {
-      setDepth(String(depths[0]))
-    }
-  }, [metric, depths, depth])
-
-  const activeDepthParam = metric.startsWith('soil_') && depths.length > 0 ? depth : undefined
+  const activeDepth =
+    metric.startsWith('soil_') && depths.length > 0
+      ? depths.some((d) => String(d) === depth)
+        ? depth
+        : String(depths[0])
+      : depth
+  const activeDepthParam = metric.startsWith('soil_') && depths.length > 0 ? activeDepth : undefined
   const hasSnapshot = Boolean(snapshot)
   const snapshotCursor = snapshot?.cursor ?? 0
 
@@ -211,44 +232,95 @@ export function FieldMapPage() {
         if (!controller.signal.aborted) setKrigingMeta(null)
       })
 
-    if (!krigingEnabled) {
-      return () => controller.abort()
+    if (krigingEnabled) {
+      repo
+        .interpolationRaster(
+          controller.signal,
+          metric,
+          activeDepthParam,
+          320,
+          activeScale,
+          rasterVersion,
+          'value',
+        )
+        .then((res) => {
+          if (controller.signal.aborted) {
+            URL.revokeObjectURL(res.blobUrl)
+            return
+          }
+          if (blobUrlRef.current) URL.revokeObjectURL(blobUrlRef.current)
+          blobUrlRef.current = res.blobUrl
+          if (res.bounds) {
+            setKrigingOverlay({ imageUrl: res.blobUrl, bounds: res.bounds })
+          } else {
+            setKrigingOverlay(null)
+          }
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) setKrigingOverlay(null)
+        })
     }
 
-    repo
-      .interpolationRaster(controller.signal, metric, activeDepthParam, 240, activeScale, rasterVersion)
-      .then((res) => {
-        if (controller.signal.aborted) {
-          URL.revokeObjectURL(res.blobUrl)
-          return
-        }
-        if (blobUrlRef.current) URL.revokeObjectURL(blobUrlRef.current)
-        blobUrlRef.current = res.blobUrl
-        if (res.bounds) {
-          setKrigingOverlay({ imageUrl: res.blobUrl, bounds: res.bounds })
-        } else {
-          setKrigingOverlay(null)
-        }
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) setKrigingOverlay(null)
-      })
+    if (varianceEnabled) {
+      repo
+        .interpolationRaster(
+          controller.signal,
+          metric,
+          activeDepthParam,
+          240,
+          activeScale,
+          `${rasterVersion}-var`,
+          'variance',
+        )
+        .then((res) => {
+          if (controller.signal.aborted) {
+            URL.revokeObjectURL(res.blobUrl)
+            return
+          }
+          if (varianceBlobUrlRef.current) URL.revokeObjectURL(varianceBlobUrlRef.current)
+          varianceBlobUrlRef.current = res.blobUrl
+          if (res.bounds) {
+            setVarianceOverlay({ imageUrl: res.blobUrl, bounds: res.bounds })
+          } else {
+            setVarianceOverlay(null)
+          }
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) setVarianceOverlay(null)
+        })
+    }
 
     return () => controller.abort()
-  }, [connection, hasSnapshot, snapshotCursor, metric, activeDepthParam, krigingEnabled, thresholds])
+  }, [
+    connection,
+    hasSnapshot,
+    snapshotCursor,
+    metric,
+    activeDepthParam,
+    krigingEnabled,
+    varianceEnabled,
+    thresholds,
+  ])
 
   // Giải phóng blob URL khi unmount
   useEffect(() => {
     return () => {
       if (blobUrlRef.current) URL.revokeObjectURL(blobUrlRef.current)
+      if (varianceBlobUrlRef.current) URL.revokeObjectURL(varianceBlobUrlRef.current)
     }
   }, [])
 
+  const plotRequestKey =
+    connection && clickedCoord && selectedPlotId && !selectedNodeId
+      ? `${connection.farmId}|${selectedPlotId}|${clickedCoord.lat}|${clickedCoord.lng}|${metric}|${activeDepthParam ?? ''}|${snapshotCursor}`
+      : null
+  const plotLoading = Boolean(plotRequestKey && plotState.key !== plotRequestKey)
+  const plotResult = plotRequestKey && plotState.key === plotRequestKey ? plotState.result : null
+
   // Gọi API nội suy Kriging khi người dùng bấm vào ô đất hoặc khi đổi chỉ số/độ sâu/dữ liệu mới
   useEffect(() => {
-    if (!connection || !clickedCoord || !selectedPlotId || selectedNodeId) return
+    if (!plotRequestKey || !connection || !clickedCoord) return
     const controller = new AbortController()
-    setPlotLoading(true)
     const repo = createFieldRepository(connection)
     repo
       .interpolationValue(
@@ -260,21 +332,22 @@ export function FieldMapPage() {
       )
       .then((res) => {
         if (!controller.signal.aborted) {
-          setPlotResult(res.in_field ? res : null)
+          setPlotState({ key: plotRequestKey, result: res.in_field ? res : null })
         }
       })
       .catch(() => {
         if (!controller.signal.aborted) {
+          setPlotState({ key: plotRequestKey, result: null })
           setError('Không tính được giá trị nội suy tại điểm vừa bấm.')
         }
       })
-      .finally(() => {
-        if (!controller.signal.aborted) setPlotLoading(false)
-      })
     return () => controller.abort()
-  }, [connection, clickedCoord, selectedPlotId, selectedNodeId, metric, activeDepthParam, snapshotCursor])
+  }, [plotRequestKey, connection, clickedCoord, metric, activeDepthParam])
 
-  const visiblePoints = useMemo(() => filterPoints(points, metric, depth), [points, metric, depth])
+  const visiblePoints = useMemo(
+    () => filterPoints(points, metric, activeDepth),
+    [points, metric, activeDepth],
+  )
 
   const selectedNode = useMemo(
     () => snapshot?.nodes.find((n) => n.id === selectedNodeId),
@@ -286,7 +359,6 @@ export function FieldMapPage() {
       setSelectedNodeId(nodeId)
       setSelectedPlotId(undefined)
       setClickedCoord(null)
-      setPlotResult(null)
       const node = snapshot?.nodes.find((n) => n.id === nodeId)
       if (node?.position) {
         setFocusTarget({
@@ -309,7 +381,6 @@ export function FieldMapPage() {
     setSelectedNodeId(undefined)
     setSelectedPlotId(undefined)
     setClickedCoord(null)
-    setPlotResult(null)
   }
 
   function openDrawer(tab: DrawerTab) {
@@ -336,11 +407,15 @@ export function FieldMapPage() {
             points={visiblePoints}
             imagery={imagery}
             metric={metric}
-            depth={depth}
+            depth={activeDepth}
+            scale={thresholds[metric]}
             krigingEnabled={krigingEnabled}
             krigingOverlay={krigingOverlay}
+            varianceEnabled={varianceEnabled}
+            varianceOverlay={varianceOverlay}
             opacity={opacity}
             showHistoryPoints={showHistoryPoints}
+            showNodeLabels={showNodeLabels}
             selectedNodeId={selectedNodeId}
             selectedPlotId={selectedPlotId}
             clickedCoord={clickedCoord}
@@ -350,6 +425,46 @@ export function FieldMapPage() {
             onClickPlot={handleClickPlot}
             onHover={setHover}
           />
+        ) : authRequired ? (
+          <div className="paw-fullscreen-empty">
+            <form
+              className="paw-lan-auth-card"
+              onSubmit={(e) => {
+                e.preventDefault()
+                if (!lanFarmId.trim() || !lanToken.trim()) return
+                saveLanAuth(lanFarmId, lanToken)
+                setAuthRequired(false)
+                setAuthNonce((n) => n + 1)
+              }}
+            >
+              <KeyRound size={28} />
+              <h1>Kết nối máy chủ PAW (LAN / Production)</h1>
+              <p>
+                Nhập mã khu quan trắc và Bearer Token được quản trị viên cấp để truy cập dữ liệu.
+              </p>
+              <label className="paw-drawer-field">
+                Mã khu quan trắc (Farm ID)
+                <input
+                  value={lanFarmId}
+                  onChange={(e) => setLanFarmId(e.target.value)}
+                  required
+                />
+              </label>
+              <label className="paw-drawer-field">
+                Bearer Token
+                <input
+                  type="password"
+                  value={lanToken}
+                  onChange={(e) => setLanToken(e.target.value)}
+                  placeholder="Dán token viewer hoặc operator…"
+                  required
+                />
+              </label>
+              <button type="submit" className="paw-btn-primary">
+                Kết nối bản đồ
+              </button>
+            </form>
+          </div>
         ) : (
           <div className="paw-fullscreen-empty" role="status">
             <MapPin size={34} />
@@ -433,7 +548,7 @@ export function FieldMapPage() {
             {metric.startsWith('soil_') && depths.length > 0 && (
               <label className="paw-popover-field">
                 <span>Độ sâu đầu dò (cm)</span>
-                <select value={depth} onChange={(e) => setDepth(e.target.value)}>
+                <select value={activeDepth} onChange={(e) => setDepth(e.target.value)}>
                   {depths.map((d) => (
                     <option key={d} value={d}>
                       {d} cm
@@ -459,12 +574,45 @@ export function FieldMapPage() {
             <label className="paw-popover-check">
               <input
                 type="checkbox"
+                checked={varianceEnabled}
+                onChange={(e) => setVarianceEnabled(e.target.checked)}
+              />
+              <Activity size={14} />
+              <span>Hiển thị vùng thiếu trạm (sai số σ cao)</span>
+            </label>
+
+            <label className="paw-popover-check">
+              <input
+                type="checkbox"
+                checked={showNodeLabels}
+                onChange={(e) => setShowNodeLabels(e.target.checked)}
+              />
+              <Radio size={14} />
+              <span>Hiển thị tên trạm</span>
+            </label>
+
+            <label className="paw-popover-check">
+              <input
+                type="checkbox"
                 checked={showHistoryPoints}
                 onChange={(e) => setShowHistoryPoints(e.target.checked)}
               />
               <Eye size={14} />
               <span>Hiển thị điểm đo lịch sử GPS ({visiblePoints.features.length})</span>
             </label>
+
+            {connection?.token && (
+              <button
+                type="button"
+                className="paw-btn-secondary"
+                onClick={() => {
+                  clearLanAuth()
+                  setAuthRequired(true)
+                }}
+              >
+                <KeyRound size={13} /> Đổi Bearer Token LAN
+              </button>
+            )}
           </div>
         )}
       </section>
@@ -547,7 +695,8 @@ export function FieldMapPage() {
           <SelectionCard
             snapshot={snapshot}
             metric={metric}
-            depth={depth}
+            depth={activeDepth}
+            meta={krigingMeta}
             selectedNode={selectedNode}
             plotResult={plotResult}
             plotLoading={plotLoading}
@@ -575,6 +724,7 @@ export function FieldMapPage() {
           snapshot={snapshot}
           points={visiblePoints}
           metric={metric}
+          depth={activeDepth}
           imagery={imagery}
           meta={krigingMeta}
           onSelectNode={handleSelectNode}

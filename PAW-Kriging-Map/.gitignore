@@ -10,5 +10,6 @@ dist/
 *.db
 *.db-*
 *.mbtiles
+!backend/data/imagery/ban-do-6.mbtiles
 *.tif
 *.tiff

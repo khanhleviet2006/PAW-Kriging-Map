@@ -16,6 +16,8 @@ import zlib
 from typing import Any
 
 import numpy as np
+from shapely import contains_xy as _shapely_contains_xy
+from shapely.geometry import Polygon as _ShapelyPolygon
 
 try:
     from pykrige.ok import OrdinaryKriging as _PyKrigeOK
@@ -37,6 +39,8 @@ DEFAULT_SCALES: dict[str, tuple[float, float]] = {
 
 RASTER_ALPHA = 175
 _SELECTED_MODEL_CACHE: dict[tuple, dict[str, Any]] = {}
+# Cache mặt nạ pixel bên trong đa giác theo (polys_sig, width, height)
+_POLYGON_MASK_CACHE: dict[tuple, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
 # Cache ảnh PNG raster Kriging trong RAM theo (dataset_sig, width, height, vmin, vmax, alpha)
 _RASTER_PNG_CACHE: dict[tuple, tuple[bytes, dict[str, float] | None, dict[str, Any] | None]] = {}
 
@@ -304,41 +308,61 @@ def select_single_best_kriging(
     return bundle
 
 
+def calculate_kriging_with_error(
+    lat: float,
+    lng: float,
+    samples: list[dict[str, Any]],
+    polygons: list[list[list[float]]],
+) -> tuple[float | None, float | None, dict[str, Any] | None]:
+    valid_samples = normalize_samples(samples)
+    if not valid_samples:
+        return None, None, None
+    if len(valid_samples) == 1:
+        return (
+            float(valid_samples[0]["value"]),
+            None,
+            {
+                "model": "single-station",
+                "best_rmse": None,
+                "rmses": {},
+                "sample_count": 1,
+                "engine": "pykrige" if HAS_PYKRIGE else "numpy-fallback",
+            },
+        )
+
+    bundle = select_single_best_kriging(valid_samples, polygons)
+    if bundle is None:
+        return None, None, None
+    if bundle["constant_value"] is not None:
+        return float(bundle["constant_value"]), 0.0, bundle
+
+    qx, qy = _to_xy_meters([lat], [lng], bundle["ref_lat"], bundle["ref_lng"])
+    pred, ss = bundle["ok"].execute("points", qx, qy)
+    val = float(np.asarray(pred)[0])
+    var_val = float(np.asarray(ss)[0]) if ss is not None else float("nan")
+    std_err = math.sqrt(max(0.0, var_val)) if math.isfinite(var_val) else None
+    if math.isfinite(val):
+        return val, std_err, bundle
+    return float(np.mean([s["value"] for s in valid_samples])), None, bundle
+
+
 def calculate_kriging(
     lat: float,
     lng: float,
     samples: list[dict[str, Any]],
     polygons: list[list[list[float]]],
 ) -> tuple[float | None, dict[str, Any] | None]:
-    valid_samples = normalize_samples(samples)
-    if not valid_samples:
-        return None, None
-    if len(valid_samples) == 1:
-        return float(valid_samples[0]["value"]), {
-            "model": "single-station",
-            "best_rmse": None,
-            "rmses": {},
-            "sample_count": 1,
-            "engine": "pykrige" if HAS_PYKRIGE else "numpy-fallback",
-        }
+    val, _, bundle = calculate_kriging_with_error(lat, lng, samples, polygons)
+    return val, bundle
 
-    bundle = select_single_best_kriging(valid_samples, polygons)
-    if bundle is None:
-        return None, None
-    if bundle["constant_value"] is not None:
-        return float(bundle["constant_value"]), bundle
 
-    qx, qy = _to_xy_meters([lat], [lng], bundle["ref_lat"], bundle["ref_lng"])
-    pred, _ = bundle["ok"].execute("points", qx, qy)
-    val = float(np.asarray(pred)[0])
-    if math.isfinite(val):
-        return val, bundle
-    return float(np.mean([s["value"] for s in valid_samples])), bundle
+def clear_kriging_caches() -> None:
+    _SELECTED_MODEL_CACHE.clear()
+    _POLYGON_MASK_CACHE.clear()
+    _RASTER_PNG_CACHE.clear()
 
 
 def resolve_scale(metric: str, thresholds: dict[str, list[float]] | None = None) -> tuple[float, float]:
-    if metric == "soil_moisture":
-        return DEFAULT_SCALES["soil_moisture"]
     if thresholds and metric in thresholds and len(thresholds[metric]) == 2:
         low, high = float(thresholds[metric][0]), float(thresholds[metric][1])
         if high > low:
@@ -396,6 +420,54 @@ def _encode_rgba_png(width: int, height: int, rgba_bytes: bytearray) -> bytes:
     )
 
 
+def _get_polygon_pixel_mask(
+    polygons: list[list[list[float]]],
+    bounds: dict[str, float],
+    width: int,
+    height: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    polys_sig = tuple(
+        tuple((round(float(c[0]), 9), round(float(c[1]), 9)) for c in poly) for poly in polygons
+    )
+    mask_key = (polys_sig, int(width), int(height))
+    cached = _POLYGON_MASK_CACHE.get(mask_key)
+    if cached is not None:
+        return cached
+
+    lat_axis = np.linspace(bounds["north"], bounds["south"], height, endpoint=False)
+    lng_axis = np.linspace(bounds["west"], bounds["east"], width, endpoint=False)
+    grid_lng, grid_lat = np.meshgrid(lng_axis, lat_axis)
+
+    mask = np.zeros((height, width), dtype=bool)
+    for poly in polygons:
+        if len(poly) < 3:
+            continue
+        geom = _ShapelyPolygon([(float(c[1]), float(c[0])) for c in poly])
+        if not geom.is_empty:
+            mask |= _shapely_contains_xy(geom, grid_lng, grid_lat)
+
+    ys, xs = np.nonzero(mask)
+    in_lats = lat_axis[ys]
+    in_lngs = lng_axis[xs]
+    entry = (ys, xs, in_lats, in_lngs)
+    if len(_POLYGON_MASK_CACHE) >= 24:
+        _POLYGON_MASK_CACHE.pop(next(iter(_POLYGON_MASK_CACHE)))
+    _POLYGON_MASK_CACHE[mask_key] = entry
+    return entry
+
+
+def get_uncertainty_color(std_err: float, max_err: float) -> tuple[int, int, int, int]:
+    span = max(max_err, 1e-6)
+    ratio = max(0.0, min(1.0, std_err / span))
+    if ratio < 0.35:
+        return 254, 243, 199, round(ratio / 0.35 * 70)
+    if ratio < 0.7:
+        t = (ratio - 0.35) / 0.35
+        return 249, round(158 - 43 * t), round(11 + 11 * t), round(90 + 80 * t)
+    t = (ratio - 0.7) / 0.3
+    return 220, round(38 * (1 - t)), round(38 * (1 - t)), round(170 + 50 * t)
+
+
 def generate_kriging_raster_png(
     samples: list[dict[str, Any]],
     polygons: list[list[list[float]]],
@@ -404,6 +476,7 @@ def generate_kriging_raster_png(
     vmin: float = 40.0,
     vmax: float = 70.0,
     alpha: int = RASTER_ALPHA,
+    mode: str = "value",
 ) -> tuple[bytes, dict[str, float] | None, dict[str, Any] | None]:
     bounds = get_polygons_bounds(polygons)
     if bounds is None:
@@ -417,60 +490,70 @@ def generate_kriging_raster_png(
         round(float(vmin), 4),
         round(float(vmax), 4),
         int(alpha),
+        mode,
     )
     cached_raster = _RASTER_PNG_CACHE.get(raster_key)
     if cached_raster is not None:
         return cached_raster
 
     rgba = bytearray(width * height * 4)
-    north, south = bounds["north"], bounds["south"]
-    west, east = bounds["west"], bounds["east"]
-
-    lat_axis = np.linspace(north, south, height, endpoint=False)
-    lng_axis = np.linspace(west, east, width, endpoint=False)
-
-    inside_coords: list[tuple[int, int, float, float]] = []
-    for y in range(height):
-        lat_val = float(lat_axis[y])
-        for x in range(width):
-            lng_val = float(lng_axis[x])
-            if any(is_point_in_polygon(lat_val, lng_val, poly) for poly in polygons):
-                inside_coords.append((y, x, lat_val, lng_val))
+    ys, xs, in_lats, in_lngs = _get_polygon_pixel_mask(polygons, bounds, width, height)
+    inside_count = int(len(ys))
 
     bundle: dict[str, Any] | None = None
     alpha_clamped = max(0, min(255, int(alpha)))
 
-    if inside_coords and len(valid_samples) >= 2:
+    if inside_count > 0 and len(valid_samples) >= 2:
         bundle = select_single_best_kriging(valid_samples, polygons)
         if bundle is not None:
             mean_val = float(np.mean([s["value"] for s in valid_samples]))
             if bundle["constant_value"] is not None:
-                preds = np.full(len(inside_coords), float(bundle["constant_value"]), dtype=np.float64)
+                preds = np.full(inside_count, float(bundle["constant_value"]), dtype=np.float64)
+                std_errs = np.zeros(inside_count, dtype=np.float64)
             else:
-                in_lats = [item[2] for item in inside_coords]
-                in_lngs = [item[3] for item in inside_coords]
                 qx, qy = _to_xy_meters(in_lats, in_lngs, bundle["ref_lat"], bundle["ref_lng"])
-                raw_pred, _ = bundle["ok"].execute("points", qx, qy)
+                raw_pred, raw_ss = bundle["ok"].execute("points", qx, qy)
                 preds = np.asarray(raw_pred, dtype=np.float64)
+                ss_arr = np.asarray(raw_ss, dtype=np.float64) if raw_ss is not None else np.zeros(inside_count)
+                std_errs = np.sqrt(np.maximum(0.0, np.nan_to_num(ss_arr, nan=0.0)))
 
-            for idx, (y, x, _, _) in enumerate(inside_coords):
-                val = float(preds[idx])
-                clean_val = val if math.isfinite(val) else mean_val
-                r, g, b = get_gis_color(clean_val, vmin=vmin, vmax=vmax)
-                p = (y * width + x) * 4
+            if mode == "variance":
+                max_err = max(float(np.max(std_errs)) if std_errs.size else 0.0, 0.25 * max(vmax - vmin, 1.0) * 0.25)
+                for idx in range(inside_count):
+                    r, g, b, a_val = get_uncertainty_color(float(std_errs[idx]), max_err)
+                    scaled_a = round(a_val * (alpha_clamped / 255.0))
+                    p = (int(ys[idx]) * width + int(xs[idx])) * 4
+                    rgba[p] = r
+                    rgba[p + 1] = g
+                    rgba[p + 2] = b
+                    rgba[p + 3] = scaled_a
+            else:
+                for idx in range(inside_count):
+                    val = float(preds[idx])
+                    clean_val = val if math.isfinite(val) else mean_val
+                    r, g, b = get_gis_color(clean_val, vmin=vmin, vmax=vmax)
+                    p = (int(ys[idx]) * width + int(xs[idx])) * 4
+                    rgba[p] = r
+                    rgba[p + 1] = g
+                    rgba[p + 2] = b
+                    rgba[p + 3] = alpha_clamped
+    elif inside_count > 0 and len(valid_samples) == 1:
+        if mode == "variance":
+            for idx in range(inside_count):
+                p = (int(ys[idx]) * width + int(xs[idx])) * 4
+                rgba[p] = 220
+                rgba[p + 1] = 38
+                rgba[p + 2] = 38
+                rgba[p + 3] = round(140 * (alpha_clamped / 255.0))
+        else:
+            val = float(valid_samples[0]["value"])
+            r, g, b = get_gis_color(val, vmin=vmin, vmax=vmax)
+            for idx in range(inside_count):
+                p = (int(ys[idx]) * width + int(xs[idx])) * 4
                 rgba[p] = r
                 rgba[p + 1] = g
                 rgba[p + 2] = b
                 rgba[p + 3] = alpha_clamped
-    elif inside_coords and len(valid_samples) == 1:
-        val = float(valid_samples[0]["value"])
-        r, g, b = get_gis_color(val, vmin=vmin, vmax=vmax)
-        for y, x, _, _ in inside_coords:
-            p = (y * width + x) * 4
-            rgba[p] = r
-            rgba[p + 1] = g
-            rgba[p + 2] = b
-            rgba[p + 3] = alpha_clamped
         bundle = {
             "model": "single-station",
             "best_rmse": None,

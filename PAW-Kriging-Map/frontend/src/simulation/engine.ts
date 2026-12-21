@@ -21,7 +21,7 @@ export const limits: Record<Metric, readonly [number, number]> = {
 const normal: Record<Metric, readonly [number, number]> = {
   air_temperature: [23, 28],
   air_humidity: [60, 80],
-  soil_moisture: [30, 45],
+  soil_moisture: [45, 62],
   soil_ph: [6, 7],
 }
 const units = {

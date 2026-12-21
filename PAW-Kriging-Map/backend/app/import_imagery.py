@@ -4,6 +4,7 @@ import argparse
 import json
 import sqlite3
 import tempfile
+from contextlib import closing
 from pathlib import Path
 
 from .imagery import IDENTIFIER
@@ -61,7 +62,7 @@ def import_geotiff(
         temporary.close()
         temp = Path(temporary.name)
         try:
-            with sqlite3.connect(temp) as db:
+            with closing(sqlite3.connect(temp)) as db, db:
                 db.executescript(
                     "CREATE TABLE metadata(name TEXT PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE tiles(zoom_level INTEGER,tile_column INTEGER,tile_row INTEGER,tile_data BLOB,PRIMARY KEY(zoom_level,tile_column,tile_row));"
                 )

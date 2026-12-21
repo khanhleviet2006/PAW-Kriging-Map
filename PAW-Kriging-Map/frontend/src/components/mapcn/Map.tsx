@@ -7,7 +7,7 @@ import * as maplibre from 'maplibre-gl'
 import type { MapOptions, StyleSpecification } from 'maplibre-gl'
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url'
 import 'maplibre-gl/dist/maplibre-gl.css'
-import { Minus, Plus, LocateFixed } from 'lucide-react'
+import { Compass, Minus, Plus, LocateFixed } from 'lucide-react'
 import { MapContext, useMap } from './context'
 maplibre.setWorkerUrl(workerUrl)
 const EMPTY_STYLE: StyleSpecification = {
@@ -41,6 +41,9 @@ export function Map({
       transformRequest: options.current.transformRequest,
       attributionControl: { compact: true },
     })
+    if (typeof maplibre.ScaleControl === 'function' && typeof map.addControl === 'function') {
+      map.addControl(new maplibre.ScaleControl({ maxWidth: 110, unit: 'metric' }), 'bottom-right')
+    }
     map.on('load', () => setValue({ map, isLoaded: true }))
     map.on('error', () =>
       options.current.onError(
@@ -72,8 +75,15 @@ export function MapControls({ onFit }: { onFit: () => void }) {
       <button aria-label="Thu nhỏ GPS" onClick={() => map?.zoomOut()}>
         <Minus />
       </button>
-      <button aria-label="Vừa các điểm GPS" onClick={onFit}>
+      <button aria-label="Vừa các điểm GPS" title="Căn vừa toàn khu vực" onClick={onFit}>
         <LocateFixed />
+      </button>
+      <button
+        aria-label="Xoay về hướng Bắc"
+        title="Xoay bản đồ về hướng Bắc"
+        onClick={() => map?.resetNorth?.({ duration: 350 })}
+      >
+        <Compass />
       </button>
     </div>
   )
